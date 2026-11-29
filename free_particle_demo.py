@@ -1,6 +1,6 @@
 """Animate position and momentum distributions with live sliders.
 
-Requires NumPy, Matplotlib, and the three companion modules."""
+Requires NumPy, Matplotlib, evolution.py, wavefunctions.py, and observables.py"""
 
 import argparse
 
