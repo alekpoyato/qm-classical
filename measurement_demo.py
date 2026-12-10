@@ -1,236 +1,294 @@
-"""Animate a quantum anharmonic oscillator and compare it with classical motion.
+"""All six demos in one window.
 
-Requires NumPy, Matplotlib, wavefunctions.py, observables.py, potentials.py,
-plus evolution.py. Preparation sliders restart the experiment at t=0.
+    python demo.py free          Free wave packet spreading
+    python demo.py harmonic      Harmonic oscillator next to a classical particle
+    python demo.py quartic       Anharmonic oscillator: quantum mean leaves the classical path
+    python demo.py ensemble      ...compared with a cloud of classical particles
+    python demo.py measurement   Single position measurements at the click of a button
+    python demo.py monitoring    Continuous position monitoring
+
+The demos differ only in the potential and in which extras are drawn, so each
+one is a row in the DEMOS table below.
 """
 
-import numpy as np
+import argparse
+
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib.animation import FuncAnimation
-from matplotlib.widgets import Slider, Button
+from matplotlib.widgets import Button, Slider
 
-from wavefunctions import position_grid, gaussian, probability_density
-from observables import momentum_wavefunction, position_statistics
-from evolution import potential_step
-from potentials import quartic, quartic_force
-from classical import verlet_step, gaussian_ensemble, ensemble_statistics
-from measurement import measure_position
+from potentials import make_potential
+from quantum import momentum_density
+from simulation import Simulation
+
+HBAR = 1.0
+STEPS_PER_FRAME = 15  # at playback speed 1; each step is dt = 0.001
+
+# extras: particle = classical particle, mean = quantum mean, ensemble = classical
+# cloud, measure = measurement button, monitor = continuous monitoring,
+# scrub = time slider, follow = the view moves with the packet.
+DEMOS = {
+    "free": dict(title="Free quantum wave packet", potential="free", t_end=4.0,
+                 extras="scrub follow", grid=(100.0, 8192), start=dict(x0=0.0, p0=2.0)),
+    "harmonic": dict(title="Quantum packet in a harmonic potential", potential="harmonic",
+                     t_end=4 * np.pi, extras="particle",
+                     start=dict(x0=3.0, sigma=1 / np.sqrt(2))),
+    "quartic": dict(title="Quantum vs. classical motion: harmonic + quartic potential",
+                    potential="quartic", t_end=8.0, extras="particle mean"),
+    "ensemble": dict(title="Quantum packet vs. classical ensemble", potential="quartic",
+                     t_end=8.0, extras="particle mean ensemble"),
+    "measurement": dict(title="Position measurement: localization and disturbance",
+                        potential="quartic", t_end=8.0,
+                        extras="particle mean ensemble measure"),
+    "monitoring": dict(title="Continuous position monitoring", potential="quartic",
+                       t_end=8.0, extras="particle mean ensemble monitor"),
+}
+
+# name: (label, lowest, highest, starting value)
+SLIDERS = {
+    "x0": ("Initial position", -4, 4, 1.5),
+    "p0": ("Initial momentum", -4, 4, 0.0),
+    "sigma": ("Initial width", 0.25, 2, 0.5),
+    "mass": ("Mass", 0.5, 3, 1.0),
+    "omega": ("Angular frequency ω", 0.5, 2, 1.0),
+    "lam": ("Quartic strength λ", 0, 0.3, 0.1),
+    "resolution": ("Detector resolution r", 0.2, 2, 0.5),
+    "strength": ("Monitoring strength k", 0, 2, 0.5),
+    "time": ("Time", 0, 4, 0.0),
+}
 
 
-def main(show=True, *, count=4096, seed=42):
-    x = position_grid(-40, 40, 2048)
-    dx = x[1] - x[0]
-    hbar = 1.0
-    dt = 0.001  # Numerical time step; playback speed changes step count only.
-    state = {"psi": None, "V": None, "time": 0.0, "paused": False}
+def run(name, show=True, count=4096, seed=42):
+    demo = DEMOS[name]
+    kind, t_end, extras = demo["potential"], demo["t_end"], demo["extras"].split()
+    x_max, points = demo.get("grid", (40.0, 2048))
+    state = {"sim": None, "reference": None, "paused": False, "monitoring": True,
+             "heating": 0.0, "note": ""}
 
-    fig, (ax_x, ax_p) = plt.subplots(1, 2, figsize=(14, 10))
-    fig.subplots_adjust(left=.08, right=.95, top=.74, bottom=.52, wspace=.3)
-    fig.suptitle("Position measurement: localization and disturbance", fontsize=17)
-    measurement_status = fig.text(.08, .925, "No measurement yet.", fontsize=10)
-    status = fig.text(.08, .79, "", fontsize=10)
-    for ax, title, xlabel, ylabel in [
-        (ax_x, "Position distribution", "Position x", "Probability density |ψ|²"),
-        (ax_p, "Momentum distribution", "Momentum p", "Probability density |φ|²"),
-    ]:
-        ax.set(title=title, xlabel=xlabel, ylabel=ylabel)
+    # ---------------------------------------------------------------- figure
+    fig, axes = plt.subplots(1, 2, figsize=(14, 10))
+    fig.subplots_adjust(left=.08, right=.95, top=.76, bottom=.50, wspace=.25)
+    fig.suptitle(demo["title"], fontsize=16)
+    status = fig.text(.08, .93, "", fontsize=10, va="top")
+    axes[0].set(title="Position", xlabel="Position x", ylabel="Probability density |ψ|²")
+    axes[1].set(title="Momentum", xlabel="Momentum p", ylabel="Probability density |φ|²")
+
+    def curves(**style):  # one curve on each plot
+        return [ax.plot([], [], **style)[0] for ax in axes]
+
+    def markers(**style):  # one vertical line on each plot
+        return [ax.axvline(0, **style) for ax in axes]
+
+    def move(lines, x_value, p_value):
+        for line, value in zip(lines, (x_value, p_value)):
+            line.set_xdata([value, value])
+
+    art = {"quantum": curves(lw=2, color="#2768c7", label="Quantum density")}
+    if "particle" in extras:
+        art["particle"] = markers(color="#e77722", ls="--", label="Classical particle")
+    if "mean" in extras:
+        art["mean"] = markers(color="#169c89", ls=":", label="Quantum mean")
+    if "ensemble" in extras:
+        art["ensemble"] = curves(color="#c64a91", drawstyle="steps-mid", alpha=.8,
+                                 label=f"Classical ensemble ({count:,})")
+    if "monitor" in extras:
+        art["reference"] = curves(color="black", ls="--", alpha=.6,
+                                  label="Unmonitored quantum")
+    for ax in axes:
         ax.grid(alpha=.2)
+        ax.legend(loc="upper right", fontsize=8)
 
-    line_x, = ax_x.plot([], [], lw=2, color="#2768c7", label="Quantum density")
-    line_p, = ax_p.plot([], [], lw=2, color="#7b42b5", label="Quantum density")
-    classical_x = ax_x.axvline(3, color="#e77722", ls="--", label="Single classical particle")
-    classical_p = ax_p.axvline(0, color="#e77722", ls="--", label="Single classical particle")
-    quantum_x = ax_x.axvline(3, color="#169c89", ls=":", label="Quantum mean")
-    quantum_p = ax_p.axvline(0, color="#169c89", ls=":", label="Quantum mean")
-    ensemble_x, = ax_x.plot([], [], color="#c64a91", drawstyle="steps-mid", alpha=.8,
-                            label="Unmeasured ensemble")
-    ensemble_p, = ax_p.plot([], [], color="#c64a91", drawstyle="steps-mid", alpha=.8,
-                            label="Unmeasured ensemble")
-    ensemble_mean_x = ax_x.axvline(0, color="#c64a91", ls="--", label="Ensemble mean")
-    ensemble_mean_p = ax_p.axvline(0, color="#c64a91", ls="--", label="Ensemble mean")
-    ax_x.legend(loc="upper right", fontsize=7)
-    ax_p.legend(loc="upper right", fontsize=7)
-    fig.text(.08, .39,
-             "Preparation sliders restart. Measure pauses the motion; Play continues the updated state.\n"
-             f"Pink histograms: {count:,} independent classical particles, seed {seed}. Slider resets reuse the seed.\n"
-             "Classical references remain unmeasured after a click; they are not matched conditioned states.", fontsize=10)
+    # -------------------------------------------------------------- controls
+    names = ["x0", "p0", "sigma", "mass"]
+    names += ["omega"] if kind != "free" else []
+    names += ["lam"] if kind == "quartic" else []
+    names += [n for n, extra in [("resolution", "measure"), ("strength", "monitor"),
+                                 ("time", "scrub")] if extra in extras]
+    sliders = {}
+    for row, key in enumerate(names):
+        label, low, high, value = SLIDERS[key]
+        value = demo.get("start", {}).get(key, value)
+        slider_axis = fig.add_axes([.24, .40 - .04 * row, .64, .022])
+        sliders[key] = Slider(slider_axis, label, low, high, valinit=value)
+    speed = Slider(fig.add_axes([.24, .04, .22, .022]), "Playback speed", .25, 2, valinit=1)
+    pause = Button(fig.add_axes([.52, .025, .10, .045]), "Pause")
+    reset = Button(fig.add_axes([.64, .025, .10, .045]), "Reset")
 
-    def slider(y, label, low, high, initial):
-        return Slider(fig.add_axes([.24, y, .64, .024]), label, low, high, valinit=initial)
-
-    controls = {
-        "x0": slider(.34, "Initial position", -3, 3, 1.5),
-        "p0": slider(.295, "Initial momentum", -3, 3, 0),
-        "sigma": slider(.25, "Initial width", .3, 1.2, .5),
-        "mass": slider(.205, "Mass", .5, 2, 1),
-        "omega": slider(.16, "Angular frequency ω", .5, 2, 1),
-        "lam": slider(.115, "Quartic strength λ", 0, .3, .1),
-    }
-    resolution = slider(.075, "Detector resolution r", .2, 2, .5)
-    speed = Slider(fig.add_axes([.24, .025, .25, .024]), "Playback speed", .25, 2, valinit=1)
-    pause = Button(fig.add_axes([.54, .01, .10, .045]), "Pause")
-    reset = Button(fig.add_axes([.66, .01, .10, .045]), "Reset")
-    preset = Button(fig.add_axes([.78, .01, .17, .045]), "Measure position")
-
-    def draw_frame():
-        t, psi = state["time"], state["psi"]
-        m, w = controls["mass"].val, controls["omega"].val
-        x0, p0 = controls["x0"].val, controls["p0"].val
-        # The classical reference is integrated numerically with the same dt.
-        xc, pc = state["xc"], state["pc"]
-        rho = probability_density(psi)
-        p, phi = momentum_wavefunction(psi, dx, hbar, x_min=x[0])
-        density_p = probability_density(phi)
-        line_x.set_data(x, rho)
-        line_p.set_data(p, density_p)
-        classical_x.set_xdata([xc, xc])
-        classical_p.set_xdata([pc, pc])
-        stats = position_statistics(x, psi)
-        dp = p[1] - p[0]
-        norm_p = np.sum(density_p) * dp
-        mean_p = np.sum(p * density_p) * dp / norm_p
-        quantum_x.set_xdata([stats["mean"]]*2)
-        quantum_p.set_xdata([mean_p]*2)
-        width_p = np.sqrt(np.sum((p - mean_p)**2 * density_p) * dp / norm_p)
-        ex = ensemble_statistics(state["ensemble_x"])
-        ep = ensemble_statistics(state["ensemble_p"])
-        ensemble_mean_x.set_xdata([ex["mean"]]*2)
-        ensemble_mean_p.set_xdata([ep["mean"]]*2)
-        # Counts / (ALL particles * bin width): do not renormalize visible bins.
-        for axis, values, curve in [(ax_x, state["ensemble_x"], ensemble_x),
-                                    (ax_p, state["ensemble_p"], ensemble_p)]:
-            lo, hi = axis.get_xlim()
-            lo, hi = min(lo, float(values.min())*1.1), max(hi, float(values.max())*1.1)
-            axis.set_xlim(lo, hi)
-            bins = np.linspace(lo, hi, 101)
-            counts, edges = np.histogram(values, bins=bins)
-            density = counts / (values.size * np.diff(edges))
-            curve.set_data((edges[:-1]+edges[1:])/2, density)
-            axis.set_ylim(0, max(axis.get_ylim()[1], 1.1*density.max()))
-        energy = (np.sum(p**2 / (2*m) * density_p) * dp / norm_p
-                  + np.sum(state["V"] * rho) * dx / stats["norm"])
-        force_mean = np.sum(state["force"](x) * rho) * dx / stats["norm"]
-        force_gap = force_mean - state["force"](stats["mean"])
-        edge = np.sum(rho[np.abs(x) > 32]) * dx / stats["norm"]
-        tail = np.sum(density_p[np.abs(p) > .8*np.max(np.abs(p))]) * dp / norm_p
-        state["diagnostics"] = dict(energy=energy, norm=stats["norm"], edge=edge,
-                                    tail=tail, mean_x=stats["mean"], mean_p=mean_p,
-                                    width_x=stats["width"], width_p=width_p, ensemble_x=ex, ensemble_p=ep)
-        status.set_text(
-            f"t = {t:.2f}     ⟨x⟩ = {stats['mean']:.3f}     ⟨p⟩ = {mean_p:.3f}     "
-            f"σx = {stats['width']:.3f}     σp = {width_p:.3f}\n"
-            f"Probability = {stats['norm']:.6f}     Total energy = {energy:.5f}     "
-            f"|⟨x⟩ − classical x| = {abs(stats['mean'] - xc):.2e}\n"
-            f"⟨F⟩ − F(⟨x⟩) = {force_gap:.3f}     Edge probability = {edge:.1e}     "
-            f"High-momentum tail = {tail:.1e}\n"
-            f"Ensemble: ⟨x⟩ = {ex['mean']:.3f} ± {ex['mean_se']:.3f} SE, "
-            f"σx = {ex['width']:.3f};  ⟨p⟩ = {ep['mean']:.3f} ± {ep['mean_se']:.3f} SE, "
-            f"σp = {ep['width']:.3f}")
-        # Expand the view if nonlinear dynamics creates taller peaks or wider tails.
-        ax_x.set_ylim(0, max(ax_x.get_ylim()[1], 1.1*np.max(rho)))
-        ax_p.set_ylim(0, max(ax_p.get_ylim()[1], 1.1*np.max(density_p)))
-        occupied = np.abs(p[density_p > np.max(density_p)*1e-5])
-        if occupied.size and occupied.max() > ax_p.get_xlim()[1]:
-            ax_p.set_xlim(-1.1*occupied.max(), 1.1*occupied.max())
-        return line_x, line_p, classical_x, classical_p, quantum_x, quantum_p, ensemble_x, ensemble_p, ensemble_mean_x, ensemble_mean_p, status
-
+    # ---------------------------------------------------------- the physics
     def prepare(_=None):
-        m, w = controls["mass"].val, controls["omega"].val
-        sigma = controls["sigma"].val
-        x0, p0 = controls["x0"].val, controls["p0"].val
-        state["psi"] = gaussian(x, x0=x0, p0=p0, sigma=sigma, hbar=hbar)
-        lam = controls["lam"].val
-        state["V"] = quartic(x, mass=m, omega=w, lam=lam)
-        state["force"] = lambda position: quartic_force(position, mass=m, omega=w, lam=lam)
-        state["xc"], state["pc"] = x0, p0
-        state["ensemble_x"], state["ensemble_p"] = gaussian_ensemble(
-            x0=x0, p0=p0, sigma=sigma, hbar=hbar, count=count, seed=seed)
-        state["rng"] = np.random.default_rng(seed + 1)
-        state["measurements"] = 0
-        measurement_status.set_text("No measurement yet. Detector resolution changes do not restart time.")
-        state["time"] = 0.0
-        # Use generous display limits; these are not the simulation boundaries.
-        amplitude_x = np.hypot(x0, p0/(m*w))
-        widths_x = [sigma, hbar/(2*m*w*sigma)]
-        widths_p = [hbar/(2*sigma), m*w*sigma]
-        limit_x = min(35, max(6, amplitude_x + 5*max(widths_x)))
-        limit_p = max(12, m*w*amplitude_x + 6*max(widths_p))
-        ax_x.set(xlim=(-limit_x, limit_x), ylim=(0, 1.15/(np.sqrt(2*np.pi)*min(widths_x))))
-        ax_p.set(xlim=(-limit_p, limit_p), ylim=(0, 1.15/(np.sqrt(2*np.pi)*min(widths_p))))
-        draw_frame()
-        fig.canvas.draw_idle()
+        """Build a fresh simulation from the sliders and restart at t = 0."""
+        v = {key: slider.val for key, slider in sliders.items()}
+        omega = v.get("omega", 1.0)
+        V, F = make_potential(kind, v["mass"], omega, v.get("lam", 0.0))
+        common = dict(x0=v["x0"], p0=v["p0"], sigma=v["sigma"], mass=v["mass"],
+                      hbar=HBAR, seed=seed, x_max=x_max, points=points)
+        state["sim"] = Simulation(V, F, ensemble_size=count if "ensemble" in extras else 0,
+                                  **common)
+        if "monitor" in extras:
+            state["reference"] = Simulation(V, F, **common)
+        state["heating"], state["note"] = 0.0, ""
 
-    def animate(_):
+        # Fixed view, wide enough for the whole classical orbit.
+        reach = np.hypot(v["x0"], v["p0"] / (v["mass"] * omega))
+        axes[0].set_xlim(-max(6, reach + 4), max(6, reach + 4))
+        axes[1].set_xlim(-max(8, v["mass"] * omega * reach + 5),
+                         max(8, v["mass"] * omega * reach + 5))
+        for ax in axes:
+            ax.set_ylim(0, 1e-9)  # draw() raises this to fit the curves
+        draw()
+
+    def advance(_=None):
+        """One animation frame: step the physics, then redraw."""
+        sim = state["sim"]
         if not state["paused"]:
-            m, w = controls["mass"].val, controls["omega"].val
-            # Advance the CURRENT state with small Strang steps, not one large step.
-            for _ in range(max(1, round(15 * speed.val))):
-                step = min(dt, 8.0 - state["time"])
-                if step <= 1e-12:
-                    state["paused"] = True
-                    pause.label.set_text("Play")
-                    break
-                state["psi"] = potential_step(state["psi"], state["V"], dx, step,
-                                              mass=m, hbar=hbar)
-                state["xc"], state["pc"] = verlet_step(
-                    state["xc"], state["pc"], state["force"], step, mass=m)
-                state["ensemble_x"], state["ensemble_p"] = verlet_step(
-                    state["ensemble_x"], state["ensemble_p"], state["force"], step, mass=m)
-                state["time"] += step
-        return draw_frame()
+            steps = max(1, round(STEPS_PER_FRAME * speed.val))
+            if "monitor" in extras:
+                sim.strength = sliders["strength"].val if state["monitoring"] else 0.0
+                state["heating"] += sim.strength * HBAR**2 / sim.mass * steps * sim.dt
+                state["reference"].step(steps)
+            sim.step(steps)
+            if sim.time >= t_end - 1e-9:
+                set_paused(True)
+        draw()
 
-    def toggle(_):
-        if state["time"] >= 8.0 - 1e-10:
-            prepare()
-        state["paused"] = not state["paused"]
-        pause.label.set_text("Play" if state["paused"] else "Pause")
+    def draw():
+        sim = state["sim"]
+        obs = sim.observables()
+        p, density_p = momentum_density(sim.x, sim.psi, HBAR)
+        art["quantum"][0].set_data(sim.x, np.abs(sim.psi) ** 2)
+        art["quantum"][1].set_data(p, density_p)
+        lines = [f"t = {sim.time:.2f}     ⟨x⟩ = {obs['mean_x']:.3f}     "
+                 f"⟨p⟩ = {obs['mean_p']:.3f}     σx = {obs['width_x']:.3f}     "
+                 f"σp = {obs['width_p']:.3f}     σxσp = {obs['width_x'] * obs['width_p']:.3f}"
+                 f"     Probability = {obs['norm']:.6f}"]
+
+        if "particle" in extras:
+            move(art["particle"], sim.xc, sim.pc)
+            lines.append(f"Total energy = {obs['energy']:.4f}     "
+                         f"|⟨x⟩ − classical x| = {abs(obs['mean_x'] - sim.xc):.2e}     "
+                         f"⟨F⟩ − F(⟨x⟩) = {obs['force_gap']:.3f}")
+        if "mean" in extras:
+            move(art["mean"], obs["mean_x"], obs["mean_p"])
+        if "ensemble" in extras:
+            text = "Ensemble:"
+            for ax, line, values, symbol in zip(axes, art["ensemble"], sim.ensemble, "xp"):
+                counts, edges = np.histogram(values, bins=100, range=ax.get_xlim())
+                # Divide by ALL particles so the histogram is a true density.
+                line.set_data((edges[:-1] + edges[1:]) / 2,
+                              counts / (values.size * (edges[1] - edges[0])))
+                text += (f"   ⟨{symbol}⟩ = {values.mean():.3f} ± "
+                         f"{values.std() / np.sqrt(values.size):.3f} SE,"
+                         f" σ{symbol} = {values.std():.3f}")
+            lines.append(text)
+        if "monitor" in extras:
+            ref = state["reference"]
+            ref_obs = ref.observables()
+            art["reference"][0].set_data(ref.x, np.abs(ref.psi) ** 2)
+            art["reference"][1].set_data(*momentum_density(ref.x, ref.psi, HBAR))
+            lines.append(f"Monitoring {'ON' if state['monitoring'] else 'OFF'}     "
+                         f"σx monitored / unmonitored = {obs['width_x']:.3f} / "
+                         f"{ref_obs['width_x']:.3f}     E monitored − unmonitored = "
+                         f"{obs['energy'] - ref_obs['energy']:+.3f}     "
+                         f"Expected average heating = {state['heating']:.3f}")
+        if obs["edge"] > 1e-5 or obs["tail"] > 1e-5:
+            state["note"] = "Grid limit reached: press Reset before interpreting further."
+            set_paused(True)
+        status.set_text("\n".join(lines + [state["note"]]))
+
+        if "follow" in extras:  # keep a moving, spreading packet in view
+            half_x, half_p = max(12, 4 * obs["width_x"]), max(1, 4 * obs["width_p"])
+            axes[0].set_xlim(obs["mean_x"] - half_x, obs["mean_x"] + half_x)
+            axes[1].set_xlim(obs["mean_p"] - half_p, obs["mean_p"] + half_p)
+        for ax in axes:  # grow the vertical range if a curve got taller
+            top = max(line.get_ydata().max() for line in ax.lines
+                      if len(line.get_xdata()) > 2)
+            ax.set_ylim(0, max(ax.get_ylim()[1], 1.15 * top))
+        if "scrub" in extras:  # show the time without triggering scrub()
+            sliders["time"].eventson = False
+            sliders["time"].set_val(min(sim.time, t_end))
+            sliders["time"].eventson = True
         fig.canvas.draw_idle()
+
+    # ------------------------------------------------------------- buttons
+    def set_paused(paused):
+        state["paused"] = paused
+        pause.label.set_text("Play" if paused else "Pause")
+
+    def toggle_pause(_):
+        if state["sim"].time >= t_end - 1e-9 or state["note"].startswith("Grid"):
+            prepare()
+        set_paused(not state["paused"])
 
     def restart(_):
-        state["paused"] = False
-        pause.label.set_text("Pause")
+        set_paused(False)
         prepare()
 
-    def take_measurement(_):
-        draw_frame()
-        before = state["diagnostics"].copy()
-        outcome, state["psi"] = measure_position(
-            x, state["psi"], resolution=resolution.val, rng=state["rng"])
-        state["measurements"] += 1
-        state["paused"] = True
-        pause.label.set_text("Play")
-        draw_frame()
-        after = state["diagnostics"]
-        measurement_status.set_text(
-            f"Measurement {state['measurements']}: y = {outcome:.3f}, r = {resolution.val:.2f}\n"
-            f"σx: {before['width_x']:.3f} → {after['width_x']:.3f}    "
-            f"σp: {before['width_p']:.3f} → {after['width_p']:.3f}    "
-            f"ΔE = {after['energy'] - before['energy']:+.4f} (this outcome)")
-        if after["tail"] > 1e-5 or after["edge"] > 1e-5:
-            measurement_status.set_text(measurement_status.get_text() +
-                "\nGrid limit reached: reset before interpreting further results.")
-        fig.canvas.draw_idle()
+    def measure(_):
+        sim = state["sim"]
+        before = sim.observables()
+        outcome = sim.measure(sliders["resolution"].val)
+        after = sim.observables()
+        state["note"] = (
+            f"Measured y = {outcome:.3f} with r = {sliders['resolution'].val:.2f}:     "
+            f"σx {before['width_x']:.3f} → {after['width_x']:.3f}     "
+            f"σp {before['width_p']:.3f} → {after['width_p']:.3f}     "
+            f"ΔE = {after['energy'] - before['energy']:+.4f}")
+        set_paused(True)
+        draw()
 
-    for control in controls.values():
-        control.on_changed(prepare)
-    pause.on_clicked(toggle)
+    def toggle_monitoring(_):
+        state["monitoring"] = not state["monitoring"]
+        action.label.set_text(f"Monitoring: {'ON' if state['monitoring'] else 'OFF'}")
+
+    def coherent_width(_):
+        sliders["sigma"].set_val(np.sqrt(HBAR / (2 * sliders["mass"].val * sliders["omega"].val)))
+
+    def harmonic_limit(_):
+        sliders["lam"].set_val(0)
+
+    def scrub(t):
+        """Jump straight to time t. Free motion is exact for any time step."""
+        prepare()
+        sim = state["sim"]
+        phase = np.exp(-1j * sim.p**2 * t / (2 * sim.mass * HBAR))
+        sim.psi = np.fft.ifft(phase * np.fft.fft(sim.psi))
+        sim.time = t
+        set_paused(True)
+        draw()
+
+    actions = {"harmonic": ("Coherent width", coherent_width),
+               "quartic": ("Harmonic limit", harmonic_limit),
+               "ensemble": ("Harmonic limit", harmonic_limit),
+               "measurement": ("Measure position", measure),
+               "monitoring": ("Monitoring: ON", toggle_monitoring)}
+    action = None
+    if name in actions:
+        action = Button(fig.add_axes([.76, .025, .19, .045]), actions[name][0])
+        action.on_clicked(actions[name][1])
+
+    for key, slider in sliders.items():
+        if key == "time":
+            slider.on_changed(scrub)
+        elif key not in ("resolution", "strength"):  # those two act without a restart
+            slider.on_changed(prepare)
+    pause.on_clicked(toggle_pause)
     reset.on_clicked(restart)
-    preset.on_clicked(take_measurement)
     prepare()
-    animation = FuncAnimation(fig, animate, interval=30, blit=False, cache_frame_data=False)
-    # Retain widgets and animation for as long as the figure exists.
-    fig._demo = dict(animation=animation, controls=controls, buttons=(pause, reset, preset),
-                     speed=speed, state=state, advance=animate, x=x,
-                     measure=take_measurement, resolution=resolution)
+    animation = FuncAnimation(fig, advance, interval=30, cache_frame_data=False)
+    # Keep references so the widgets stay alive, and so tests can drive the demo.
+    fig.demo = dict(animation=animation, sliders=sliders, speed=speed, state=state,
+                    buttons=(pause, reset, action), advance=advance, measure=measure)
     if show:
         plt.show()
     return fig
 
 
 if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--count", type=int, default=4096)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("demo", choices=list(DEMOS), help="which demo to run")
+    parser.add_argument("--count", type=int, default=4096, help="classical ensemble size")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
-    main(count=args.count, seed=args.seed)
+    run(args.demo, count=args.count, seed=args.seed)
