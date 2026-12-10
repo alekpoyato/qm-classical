@@ -1,59 +1,33 @@
-"""Potential energies evaluated on a position grid.
-
-These functions return V(x), not forces or time-evolution operators.
-Use the same units and mass as in the evolution functions.
+"""Potentials, each returned as a pair of functions: V(x) and the force F(x).
+The quantum code only needs V; the classical code only needs F = -dV/dx.
 """
 
-import numpy as np
 
+def oscillator(mass=1.0, omega=1.0, lam=0.0, sign=1.0):
+    """V(x) = sign * (1/2) m omega^2 x^2 + lam * x^4.
 
-def harmonic(x, *, mass=1.0, omega=1.0, center=0.0):
-    """Return V(x) = (1/2) * mass * omega**2 * (x - center)**2.
-
-    x: positions at which to evaluate the potential.
-    mass: positive particle mass.
-    omega: nonnegative angular frequency (radians per unit time).
-    center: equilibrium position, where the potential is minimal.
-
-    The corresponding force is -mass * omega**2 * (x - center).
-    omega=0 gives zero potential everywhere.
+    lam = 0 gives the harmonic oscillator, omega = 0 and lam = 0 a free
+    particle, and sign = -1 with lam > 0 a double well.
     """
-    x = np.asarray(x, dtype=float)
-    if not np.all(np.isfinite(x)):
-        raise ValueError("Positions must be finite.")
-    if not np.all(np.isfinite([mass, omega, center])):
-        raise ValueError("mass, omega, and center must be finite.")
-    if mass <= 0 or omega < 0:
-        raise ValueError("mass must be positive and omega nonnegative.")
+    k = sign * mass * omega**2
 
-    displacement = x - center
-    return 0.5 * mass * omega**2 * displacement**2
+    def V(x):
+        return 0.5 * k * x**2 + lam * x**4
 
-def square_well(x, *, width=4.0, height=10.0, center=0.0):
-    """Return a finite square well: zero inside, height outside."""
-    x = np.asarray(x, dtype=float)
+    def F(x):
+        return -k * x - 4 * lam * x**3
 
-    if not np.all(np.isfinite(x)):
-        raise ValueError("Positions must be finite.")
-    if not np.all(np.isfinite([width, height, center])):
-        raise ValueError("Parameters must be finite.")
-    if width <= 0 or height < 0:
-        raise ValueError("width must be positive and height nonnegative.")
-
-    inside = np.abs(x - center) < width / 2
-    return np.where(inside, 0.0, height)
-
-def quartic(x, *, mass=1.0, omega=1.0, lam=0.1, center=0.0):
-    """Harmonic plus quartic potential; lam >= 0 keeps it confining."""
-    if not np.isfinite(lam) or lam < 0:
-        raise ValueError("lam must be finite and nonnegative.")
-    x = np.asarray(x, dtype=float)
-    return harmonic(x, mass=mass, omega=omega, center=center) + lam * (x-center)**4
+    return V, F
 
 
-def quartic_force(x, *, mass=1.0, omega=1.0, lam=0.1, center=0.0):
-    """Force -dV/dx for the same parameters as quartic()."""
-    # Reuse potential validation to keep both definitions consistent.
-    quartic(x, mass=mass, omega=omega, lam=lam, center=center)
-    displacement = np.asarray(x, dtype=float) - center
-    return -mass * omega**2 * displacement - 4 * lam * displacement**3
+def make_potential(kind, mass=1.0, omega=1.0, lam=0.1):
+    """Build (V, F) from a name: free, harmonic, quartic or double_well."""
+    if kind == "free":
+        return oscillator(mass, 0.0, 0.0)
+    if kind == "harmonic":
+        return oscillator(mass, omega, 0.0)
+    if kind == "quartic":
+        return oscillator(mass, omega, lam)
+    if kind == "double_well":
+        return oscillator(mass, omega, lam, sign=-1.0)
+    raise ValueError(f"Unknown potential: {kind}")
