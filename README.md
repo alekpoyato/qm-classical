@@ -5,6 +5,32 @@ dimension: free motion, harmonic and anharmonic potentials, single position
 measurements, and continuous position monitoring. An experiment script then
 measures how classical a monitored quantum particle stays.
 
+## Results
+
+Does continuously measuring position help a wave packet follow the classical
+trajectory more closely? In the quartic potential, stronger monitoring kept
+the packet narrower. Yet every monitoring strength tested gave a larger
+average RMS position error than the unmonitored run.
+
+| Monitoring strength k | Average packet width | RMS position error | RMS orbit energy error |
+| --- | ---: | ---: | ---: |
+| 0 (unmonitored) | 0.842 | 0.708 | 1.283 |
+| 0.1 | 0.380 | 1.101 | 0.484 |
+| 10 | 0.162 | 1.475 | 3.604 |
+
+At k = 0.1, the packet was less than half as wide as the unmonitored packet.
+The energy calculated from its mean position and momentum also stayed closer
+to the classical energy, even as its position error grew. You can see how the
+timing matters in the lower middle panel. At k = 0.3, the packet's center
+keeps oscillating, but its peaks drift out of step with the classical particle.
+
+![Monitoring in a quartic potential. Packet width decreases with monitoring strength, while the example trajectories drift out of step with the classical trajectory.](results/experiment.png)
+
+The simulation used ħ = 0.1 and ran from t = 0 to 40. The table shows selected
+strengths. The figure shows all seven monitored strengths, with means and
+standard errors over eight random seeds each, and one deterministic unmonitored
+run as a baseline. [View the scores for each run](results/experiment.csv).
+
 ## Requirements
 
 ```bash
